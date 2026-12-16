@@ -13,6 +13,7 @@ import io.hyperfoil.clustering.messages.RequestStatsMessage;
 import io.hyperfoil.clustering.messenger.Messenger;
 import io.hyperfoil.core.impl.statistics.StatisticsCollector;
 import io.hyperfoil.core.util.CountDown;
+import io.vertx.core.Future;
 
 public class RequestStatsSender extends StatisticsCollector {
    private static final Logger log = LogManager.getLogger(RequestStatsSender.class);
@@ -44,9 +45,13 @@ public class RequestStatsSender extends StatisticsCollector {
          // (on a local eventbus we'd have to do a copy in transform() anyway)
          StatisticsSnapshot copy = statistics.clone();
          countDown.increment();
-         messenger.request(Feeds.STATS, new RequestStatsMessage(address, runId, phase.id(), stepId, metric, copy),
-               e -> abort.accept("statistics for " + phase.name() + "/" + stepId + "/" + metric, e))
-               .onComplete(reply -> countDown.countDown());
+         messenger.request(Feeds.STATS, new RequestStatsMessage(address, runId, phase.id(), stepId, metric, copy))
+               .onComplete(reply -> {
+                  if (reply.failed()) {
+                     abort.accept("statistics for " + phase.name() + "/" + stepId + "/" + metric, reply.cause());
+                  }
+                  countDown.countDown();
+               });
       }
    }
 
@@ -57,19 +62,37 @@ public class RequestStatsSender extends StatisticsCollector {
          }
 
          countDown.increment();
-         messenger.request(Feeds.STATS, new RequestStatsMessage(address, runId, phaseAndStepId >> 16, -1, null, null),
-               e -> abort.accept("the statistics terminator for phase " + phases[phaseAndStepId >> 16].name(), e))
-               .onComplete(reply -> countDown.countDown());
+         messenger.request(Feeds.STATS, new RequestStatsMessage(address, runId, phaseAndStepId >> 16, -1, null, null))
+               .onComplete(reply -> {
+                  if (reply.failed()) {
+                     abort.accept("the statistics terminator for phase " + phases[phaseAndStepId >> 16].name(),
+                           reply.cause());
+                  }
+                  countDown.countDown();
+               });
       }
       if (phase == null) {
          // TODO: it would be better to not send this for those phases that are already complete
          for (Phase p : phases) {
-            messenger.request(Feeds.STATS, new PhaseStatsCompleteMessage(address, runId, p.name()),
-                  e -> abort.accept("the stats-complete notice for phase " + p.name(), e));
+            abortOnFailedReply(messenger.request(Feeds.STATS, new PhaseStatsCompleteMessage(address, runId, p.name())),
+                  "the stats-complete notice for phase " + p.name());
          }
       } else {
-         messenger.request(Feeds.STATS, new PhaseStatsCompleteMessage(address, runId, phase.name()),
-               e -> abort.accept("the stats-complete notice for phase " + phase.name(), e));
+         abortOnFailedReply(messenger.request(Feeds.STATS, new PhaseStatsCompleteMessage(address, runId, phase.name())),
+               "the stats-complete notice for phase " + phase.name());
       }
+   }
+
+   /**
+    * Aborts the run when a stats-complete notice was not confirmed - the message could not be put on the
+    * wire, the reply timed out, nobody listens on the address, or the controller rejected it. A lost
+    * notice would leave the controller waiting forever for a phase whose stats are already collected.
+    */
+   private void abortOnFailedReply(Future<?> reply, String what) {
+      reply.onComplete(ar -> {
+         if (ar.failed()) {
+            abort.accept(what, ar.cause());
+         }
+      });
    }
 }
